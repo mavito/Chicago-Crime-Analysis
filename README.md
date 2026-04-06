@@ -2,137 +2,56 @@
 
 Tableau Dashboard available at : https://public.tableau.com/views/ChicagoCrimeAnalysis_17688458305740/Dashboard1?:language=en-US&:sid=&:redirect=auth&:display_count=n&:origin=viz_share_link
 
+Plotly board : https://ae0bd86f-66ea-4eff-8ca2-c83aa8ae072c.plotly.app
+
 ---
 
-# Chicago Crime Classification & Analysis Project
+# Chicago Crime Analytics & Interactive Dashboard
 
 ## 📋 Project Overview
 
-This project focuses on the ingestion, processing, and classification of crime data from the **City of Chicago** using Machine Learning. By analyzing records from **2020 to 2024**, the goal was to identify crime patterns and train a predictive model to classify the `Primary Type` of a crime based on temporal and spatial features.
+This project is a highly responsive, interactive web application built with **Dash** and **Plotly** to visualize historical and real-time crime data from the **City of Chicago** (2001–Present). The core objective was to build a data-heavy application that is light enough to be seamlessly deployed to **Dash Cloud Native** instances without suffering from memory constraints or sluggish load times.
 
-The solution utilizes a **Random Forest Classifier** to achieve high-accuracy classification, supported by a robust data pipeline fetching real-time data from the Chicago Data Portal API.
+To achieve this, the project pivoted from a heavy, locally-cached machine learning pipeline to an ultra-lightweight **Serverless Architecture** relying entirely on Remote API Delegation.
 
 ---
 
 ## 🛠️ Tech Stack
 
-* **Language:** Python 3.12
-* **Data Acquisition:** `requests` (Socrata Open Data API)
-* **Data Manipulation:** `pandas`
-* **Visualization:** `matplotlib`, `seaborn`, `yellowbrick`
-* **Machine Learning:** `scikit-learn` (RandomForestClassifier, Train/Test Split, Metrics)
+* **Frontend:** `dash`, `dash-bootstrap-components`
+* **Visualization:** `plotly.express`, `plotly.graph_objects`
+* **Data Integration:** `pandas`, `requests`
+* **Backend Layer:** Serverless Chicago Socrata Open Data API (SoQL)
 
 ---
 
-## ⚙️ Methodology
+## ☁️ Dash Cloud Deployment & "Cheap" Data Tricks
 
-### 1. Data Ingestion & Pipeline
+Deploying an application analyzing **over 8 million rows** of crime incidents (dating back to 2001) onto a constrained cloud server typically results in catastrophic Memory `(OOM)` crashes. The total application footprint here was strictly reduced to **< 10MB** by implementing a series of clever serverless data-handling tricks—making the app *feel* incredibly powerful without actually doing any of the heavy lifting:
 
-Rather than relying on a static CSV, the project implements a dynamic data fetcher using the **Chicago Data Portal API**.
+### 1. Zero-Caching (The SoQL Delegation Trick)
+Instead of relying on DuckDB, PostgreSQL, or local Parquet partitions to filter data, the application acts as a hollow client. When a user selects filters (e.g., "Theft" in "Evening" on "Wednesdays" from "2020-2024"), the Python backend translates these UI states directly into **Socrata Query Language (SoQL)** strings. 
 
-* 
-**Pagination:** Implemented a looping mechanism to fetch data in chunks (limit 50,000 per call) to handle large datasets effectively.
+This query is pushed strictly over HTTP to Chicago's Enterprise Socrata servers. The massive aggregation (grouping millions of rows by neighborhood, finding the highest crime occurrences, calculating geometric coordinate averages) occurs instantaneously *on their robust hardware*. Our Dash app then simply receives a tiny pre-computed JSON payload (usually `< 100KB`) representing exactly what needs to be drawn.
 
+### 2. Virtual Coordinate Injection
+Advanced geographic plotting over 30,000 unique Chicago blocks requires extensive spatial mapping. By requesting standard SoQL aggregate aliases (`avg(latitude) as avg_lat`), the external API is "tricked" into returning perfectly centered geospatial coordinates for every clustered data point natively, allowing `plotly` to render massive spatial hotspots natively and correctly without touching a `.geojson` or `.shp` file.
 
-* 
-**Scope:** The dataset covers a multi-year span (2020–2024) to capture recent trends.
+### 3. Visual Render Throttling & DOM Injection
+* **Constraint by Design:** The UI secretly limits multi-year selections to a maximum of 4 active comparison variables at any given time. This avoids rendering incomprehensible spaghetti trace charts while simultaneously preventing the browser’s WebGL canvas context from overloading.
+* **Phantom Indexing:** Time-of-day constraints were abstracted into semantic blocks (Midnight, Morning, Afternoon...). When a single block is queried, the returned dataframe is aggressively small. To ensure the Spline chart displays a continuous 24-hour cycle, a "cheap" UI trick using Pandas `MultiIndex.from_product()` instantly explodes the tiny dataframe locally and force-injects exactly `0` for all non-queried hours.
 
-
-
-### 2. Data Preprocessing & Feature Engineering
-
-Raw crime data requires significant transformation to be machine-readable.
-
-* 
-**Temporal Decomposition:** The raw `date` field was decomposed into granular features: `Year`, `Month`, `Day`, `Hour`, `Minute`, and `Second`. This allows the model to learn time-based patterns (e.g., crimes occurring more frequently at night).
-
-
-* 
-**Categorical Encoding:** High-cardinality categorical features (like `block`, `description`, `location_description`) were transformed into numerical values using `pd.factorize` .
-
-
-* **Class Imbalance Handling:** Initial EDA revealed a heavy skew in crime types. To reduce noise, the bottom 13 least frequent crime classes (e.g., "RITUALISM", "NON-CRIMINAL") were grouped into a single label: `'OTHERS'`.
-
-
-
-### 3. Model Selection: Random Forest Classifier
-
-While other models like **K-Nearest Neighbors (KNN)** and **Neural Networks (MLPClassifier)** were considered (and imported) , the **Random Forest Classifier** was selected as the primary model.
-
-**Why Random Forest?**
-
-* **Robustness:** It handles high-dimensional data and categorical features well without requiring extensive scaling (unlike KNN or Neural Networks).
-* 
-**Ensemble Power:** By using 70 estimators (trees), it reduces the risk of overfitting compared to a single Decision Tree.
-
-
-* **Interpretability:** It provides clear insights into feature importance.
-
-**Why not others?**
-
-* **Neural Networks:** Were deemed "overkill" for this tabular dataset and offer less interpretability regarding which features (Location vs. Time) drive crime classification.
-* **KNN:** Computationally expensive during inference with a dataset of this size (~1 million rows).
+### 4. Codebase Pruning
+To keep the container perfectly optimized for a Dash environment, all historically heavy analytical packages (`scikit-learn`, `.pkl` Random Forest models, and `joblib` artifacts) were structurally deleted. The deployed filesystem solely carries text instructions.
 
 ---
 
-## 📊 Exploratory Data Analysis (EDA)
+## 🚀 How to Run Locally
 
-Visualizations were used to understand the distribution of the target variable (`primary_type`).
+Clone the repository and install the lightweight dependencies:
 
-* 
-**Top Crimes:** Theft, Battery, and Criminal Damage are the most frequent crimes .
-
-
-* 
-**Rare Crimes:** Ritualism and Non-Criminal charges are statistically negligible, justifying their grouping into "OTHERS".
-
-
-
----
-
-## 📈 Model Performance & Results
-
-The Random Forest model was trained on an 80/20 split of approximately 1.1 million records.
-
-* 
-**Accuracy:** **99.29%** 
-
-
-* 
-**Precision:** **0.99** 
-
-
-* 
-**Recall:** **0.99** 
-
-
-
-### Confusion Matrix & Classification Report
-
-The model performed exceptionally well across major classes (Theft, Battery, Assault). However, the classification report highlights specific nuances:
-
-* 
-**Stalking:** The model struggled with this specific class, achieving a recall of only **0.19**. This indicates that while the model rarely misidentifies non-stalking as stalking (High Precision), it misses actual stalking cases frequently.
-
-
-* **Strong Predictors:** Classes like 'WEAPONS VIOLATION' and 'MOTOR VEHICLE THEFT' had near-perfect scores, likely due to distinct feature correlations (e.g., specific IUCR codes or locations).
-
----
-
-## 🧠 Critical Analysis (Recruiter's Note)
-
-*Feature Dominance & Data Leakage:*
-A technical review of the feature set reveals that **`iucr` (Illinois Uniform Crime Reporting code)** was included as a training feature.
-
-* **Observation:** The `iucr` code maps almost 1:1 with the `primary_type` (Target).
-* **Impact:** This explains the near 100% accuracy. The model likely "memorized" the mapping between the code and the crime name.
-* **Real-world Applicability:** In a real-world forecasting scenario (predicting a crime *before* it is filed), we would not have the `iucr` code. Removing this feature would lower accuracy but result in a more realistic predictive model based solely on Time and Location.
-
----
-
-## 🚀 Future Steps
-
-To further improve the project and deploy it for real-world use:
-
-1. **Feature Refinement:** Retrain the model *without* the `iucr` column to test its ability to predict crime types based purely on spatiotemporal data (Location + Time).
-2. **Hyperparameter Tuning:** Use `GridSearchCV` to optimize the Random Forest parameters (`max_depth`, `min_samples_split`) specifically to improve the Recall on the "Stalking" class.
+```bash
+pip install -r requirements.txt
+python app.py
+```
+*The app will boot natively on `http://127.0.0.1:8050` and will begin dynamically hydrating datasets directly from public APIs.*

@@ -1,166 +1,118 @@
-import duckdb
+import requests
 import pandas as pd
-from typing import Optional
 import logging
 
 logging.basicConfig(level=logging.INFO)
 
-DB_FILE = 'chicago_crimes.duckdb'
+API_URL = "https://data.cityofchicago.org/resource/ijzp-q8t2.json"
 
-def get_connection():
-    return duckdb.connect(DB_FILE)
-
-def init_db():
-    conn = get_connection()
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS crimes (
-            id VARCHAR PRIMARY KEY,
-            case_number VARCHAR,
-            date TIMESTAMP,
-            block VARCHAR,
-            iucr VARCHAR,
-            primary_type VARCHAR,
-            description VARCHAR,
-            location_description VARCHAR,
-            arrest BOOLEAN,
-            domestic BOOLEAN,
-            beat VARCHAR,
-            district VARCHAR,
-            ward VARCHAR,
-            community_area VARCHAR,
-            fbi_code VARCHAR,
-            x_coordinate FLOAT,
-            y_coordinate FLOAT,
-            year INTEGER,
-            updated_on TIMESTAMP,
-            latitude FLOAT,
-            longitude FLOAT
-        )
-    """)
-    conn.close()
-
-def insert_data(df: pd.DataFrame):
-    if df.empty:
-        return
-    conn = get_connection()
-    
-    # Clean up column names and types to match schema
-    cols = [
-        "id", "case_number", "date", "block", "iucr", "primary_type", 
-        "description", "location_description", "arrest", "domestic", 
-        "beat", "district", "ward", "community_area", "fbi_code", 
-        "x_coordinate", "y_coordinate", "year", "updated_on", 
-        "latitude", "longitude"
-    ]
-    
-    for c in cols:
-        if c not in df.columns:
-            df[c] = None
-    
-    df = df[cols] 
-
-    df['date'] = pd.to_datetime(df['date'])
-    df['updated_on'] = pd.to_datetime(df['updated_on'])
-    
+def ping_socrata(query_string: str) -> pd.DataFrame:
+    """Executes a raw SoQL string against the Chicago Socrata API"""
     try:
-        conn.execute("INSERT OR IGNORE INTO crimes SELECT * FROM df")
+        logging.info(f"SoQL Query: {query_string.strip()}")
+        # Prevent oversized requests
+        if "LIMIT" not in query_string.upper():
+            query_string += " LIMIT 50000"
+            
+        response = requests.get(API_URL, params={"$query": query_string})
+        if response.status_code == 200:
+            data = response.json()
+            if not data:
+                return pd.DataFrame()
+                
+            df = pd.DataFrame(data)
+            
+            # Cast generic numeric values seamlessly
+            for col in ['latitude', 'longitude', 'avg_lat', 'avg_lon', 'total_crimes', 'count', 'c_count', 'year', 'hour']:
+                if col in df.columns:
+                    df[col] = pd.to_numeric(df[col], errors='coerce')
+            return df
+        else:
+            logging.error(f"Socrata Error ({response.status_code}): {response.text}")
+            return pd.DataFrame()
     except Exception as e:
-        logging.warning(f"INSERT OR IGNORE failed, falling back to NOT IN: {e}")
-        conn.execute("""
-            INSERT INTO crimes
-            SELECT * FROM df 
-            WHERE id NOT IN (SELECT id FROM crimes)
-        """)
-    conn.close()
+        logging.error(f"Network exception calling Socrata API: {e}")
+        return pd.DataFrame()
 
-def get_latest_updated_on() -> Optional[str]:
-    conn = get_connection()
-    res = conn.execute("SELECT MAX(updated_on) FROM crimes").fetchone()
-    conn.close()
-    if res and res[0]:
-        return str(res[0]).replace(' ', 'T')
-    return None
-
-def check_and_load_years(years):
-    if not years:
-        return
-    conn = get_connection()
-    existing_years = conn.execute("SELECT DISTINCT year FROM crimes WHERE year IS NOT NULL").df()
-    conn.close()
+def get_base_filter_soql(years=None, months=None, dows=None, time_blocks=None, crimes=None) -> str:
+    """Translates Dash UI states into native SoQL conditional logic"""
+    conditions = ["latitude IS NOT NULL"]
     
-    existing = set([int(y) for y in existing_years['year'].tolist() if y])
-    for y in years:
-        if int(y) not in existing:
-            # We must fetch!
-            import data_pipeline # Internal import avoids circular deps
-            data_pipeline.fetch_data_for_year(int(y))
-
-def get_base_filter_query(years=None, months=None, dows=None, time_range=None, crimes=None):
-    where = "1=1"
     if years:
-        where += f" AND year IN ({','.join(map(str, years))})"
+        ys = ','.join(map(str, years))
+        conditions.append(f"year in ({ys})")
+        
     if months:
-        where += f" AND extract(month from date) IN ({','.join(map(str, months))})"
+        ms = ','.join(map(str, months))
+        conditions.append(f"date_extract_m(date) in ({ms})")
+        
     if dows:
-        where += f" AND (extract(isodow from date) - 1) IN ({','.join(map(str, dows))})" 
-    if time_range and len(time_range) == 2:
-        where += f" AND extract(hour from date) BETWEEN {int(time_range[0])} AND {int(time_range[1])}"
+        # Convert UI (Mon=0, Sun=6) into Socrata date_extract_dow (Sun=0, Sat=6)
+        socrata_dows = []
+        for d in dows:
+            s_val = (d + 1) % 7
+            socrata_dows.append(str(s_val))
+        ds = ','.join(socrata_dows)
+        conditions.append(f"date_extract_dow(date) in ({ds})")
+        
+    if time_blocks:
+        hour_list = []
+        mapping = {
+            'Midnight': [0,1,2,3,4],
+            'Morning': [5,6,7,8,9,10,11],
+            'Afternoon': [12,13,14,15,16],
+            'Evening': [17,18,19,20],
+            'Night': [21,22,23]
+        }
+        for tb in time_blocks:
+            if tb in mapping:
+                hour_list.extend(mapping[tb])
+        if hour_list:
+            hs = ','.join(map(str, hour_list))
+            conditions.append(f"date_extract_hh(date) in ({hs})")
+        
     if crimes:
         crime_strs = [f"'{c.replace(chr(39), chr(39)+chr(39))}'" for c in crimes]
-        where += f" AND primary_type IN ({','.join(crime_strs)})"
-    return where
+        conditions.append(f"primary_type in ({','.join(crime_strs)})")
+        
+    return " AND ".join(conditions)
 
-def get_spatial_aggregations(spatial_agg, years=None, months=None, dows=None, time_range=None, crimes=None):
-    conn = get_connection()
-    where = get_base_filter_query(years, months, dows, time_range, crimes)
+def get_spatial_aggregations(spatial_agg, years=None, months=None, dows=None, time_blocks=None, crimes=None):
+    where = get_base_filter_soql(years, months, dows, time_blocks, crimes)
     
-    # Fast database aggregations computing the top cluster colors on millions of items efficiently!
+    # We query Top 50,000 spatial intersections.
     query = f"""
-    WITH filtered AS (
-        SELECT {spatial_agg}, primary_type, latitude, longitude 
-        FROM crimes 
-        WHERE {spatial_agg} IS NOT NULL AND latitude IS NOT NULL AND longitude IS NOT NULL AND {where}
-    ),
-    counts AS (
-        SELECT {spatial_agg}, COUNT(*) as total_crimes, AVG(latitude) as latitude, AVG(longitude) as longitude
-        FROM filtered 
-        GROUP BY {spatial_agg}
-    ),
-    ranks AS (
-        SELECT {spatial_agg}, primary_type, COUNT(*) as c_count,
-               ROW_NUMBER() OVER(PARTITION BY {spatial_agg} ORDER BY COUNT(*) DESC) as rn
-        FROM filtered
-        GROUP BY {spatial_agg}, primary_type
-    )
-    SELECT c.{spatial_agg}, c.total_crimes, c.latitude, c.longitude, r.primary_type
-    FROM counts c
-    JOIN ranks r ON c.{spatial_agg} = r.{spatial_agg}
-    WHERE r.rn = 1
+    SELECT {spatial_agg}, primary_type, count(id) as c_count, avg(latitude) as avg_lat, avg(longitude) as avg_lon
+    WHERE {where} AND {spatial_agg} IS NOT NULL
+    GROUP BY {spatial_agg}, primary_type
+    ORDER BY c_count DESC
+    LIMIT 50000
     """
-    df = conn.execute(query).df()
-    conn.close()
-    return df
+    df = ping_socrata(query)
+    
+    if df.empty:
+        return df
 
-def get_temporal_aggregations(years=None, months=None, dows=None, time_range=None, crimes=None):
-    conn = get_connection()
-    where = get_base_filter_query(years, months, dows, time_range, crimes)
+    counts = df.groupby(spatial_agg)['c_count'].sum().reset_index(name='total_crimes')
+    df_sorted = df.sort_values([spatial_agg, 'c_count'], ascending=[True, False]).drop_duplicates(subset=[spatial_agg])
+    final_df = pd.merge(counts, df_sorted[[spatial_agg, 'primary_type', 'avg_lat', 'avg_lon']], on=spatial_agg)
+    return final_df
+
+def get_temporal_aggregations(years=None, months=None, dows=None, time_blocks=None, crimes=None):
+    where = get_base_filter_soql(years, months, dows, time_blocks, crimes)
     
     query = f"""
-    SELECT year, extract(hour from date) as hour, COUNT(*) as count
-    FROM crimes
-    WHERE date IS NOT NULL AND {where}
+    SELECT year, date_extract_hh(date) as hour, count(id) as count
+    WHERE {where} AND year IS NOT NULL
     GROUP BY year, hour
     ORDER BY year, hour
+    LIMIT 50000
     """
-    df = conn.execute(query).df()
-    conn.close()
-    return df
+    return ping_socrata(query)
 
-def fetch_data_for_dashboard(start_year=None) -> pd.DataFrame:
-    conn = get_connection()
-    query = "SELECT * FROM crimes"
-    if start_year:
-        query += f" WHERE year >= {start_year}"
-    df = conn.execute(query).df()
-    conn.close()
-    return df
+def fetch_unique_values(column_name: str) -> list:
+    query = f"SELECT DISTINCT {column_name} WHERE {column_name} IS NOT NULL LIMIT 50000"
+    df = ping_socrata(query)
+    if not df.empty and column_name in df.columns:
+        return sorted([str(x) for x in df[column_name].tolist() if x])
+    return []

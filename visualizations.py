@@ -1,9 +1,16 @@
 import plotly.express as px
+import plotly.graph_objects as go
 import pandas as pd
 
 def get_spatial_map(agg_df, dark_mode=True, spatial_agg='block', zoom=9.5, center=None):
     if agg_df.empty:
-        return px.scatter_mapbox(title='No Data', template='plotly_dark' if dark_mode else 'plotly_white')
+        fig = go.Figure()
+        fig.update_layout(
+            title='No Data for Selected Filters',
+            template='plotly_dark' if dark_mode else 'plotly_white',
+            margin={"r":0,"t":40,"l":0,"b":0}
+        )
+        return fig
     
     if 'total_crimes' in agg_df.columns:
         agg_df['plot_size'] = agg_df['total_crimes'].clip(upper=agg_df['total_crimes'].quantile(0.95))
@@ -18,8 +25,8 @@ def get_spatial_map(agg_df, dark_mode=True, spatial_agg='block', zoom=9.5, cente
         
     max_bubble = 18 if spatial_agg == 'block' else (25 if spatial_agg == 'beat' else 40)
     
-    fig = px.scatter_mapbox(agg_df, lat="latitude", lon="longitude", hover_name=spatial_agg,
-                            hover_data={'primary_type': True, 'total_crimes': True, 'plot_size': False, 'latitude': False, 'longitude': False},
+    fig = px.scatter_mapbox(agg_df, lat="avg_lat", lon="avg_lon", hover_name=spatial_agg,
+                            hover_data={'primary_type': True, 'total_crimes': True, 'plot_size': False, 'avg_lat': False, 'avg_lon': False},
                             color="primary_type", size="plot_size",
                             color_discrete_sequence=color_seq,
                             opacity=0.8, size_max=max_bubble,
@@ -41,7 +48,13 @@ def get_spatial_map(agg_df, dark_mode=True, spatial_agg='block', zoom=9.5, cente
 
 def get_spline_area_chart(agg_df, time_range=None, dark_mode=True):
     if agg_df.empty:
-        return px.area(title='No Data', template='plotly_dark' if dark_mode else 'plotly_white')
+        fig = go.Figure()
+        fig.update_layout(
+            title='No Data for Selected Filters',
+            template='plotly_dark' if dark_mode else 'plotly_white',
+            margin={"r":10,"t":40,"l":10,"b":10}
+        )
+        return fig
         
     agg_df['year'] = agg_df['year'].astype(str)
     
@@ -49,9 +62,6 @@ def get_spline_area_chart(agg_df, time_range=None, dark_mode=True):
     active_years = agg_df['year'].unique()
     idx = pd.MultiIndex.from_product([active_years, all_bins], names=['year', 'hour'])
     agg = agg_df.set_index(['year', 'hour']).reindex(idx).fillna(0).reset_index()
-    
-    if time_range and len(time_range) == 2:
-        agg = agg[(agg['hour'] >= time_range[0]) & (agg['hour'] <= time_range[1])]
         
     agg['time_bin_str'] = agg['hour'].apply(lambda x: f"{int(x):02d}:00")
     
