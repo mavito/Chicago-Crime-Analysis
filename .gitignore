@@ -1,0 +1,7 @@
+*.pkl
+*.duckdb
+
+venv/
+__pycache__/
+
+.DS_Store
